@@ -3,6 +3,8 @@
   "packages": {
     ".": {
       "release-type": "go",
+      "initial-version": "0.1.0",
+      "bump-minor-pre-major": true,
       "include-v-in-tag": true,
       "include-v-in-release-name": true,
       "include-component-in-tag": false
