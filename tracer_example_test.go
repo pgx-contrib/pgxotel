@@ -16,9 +16,9 @@ func ExampleQueryTracer() {
 		panic(err)
 	}
 
-	config.ConnConfig.Tracer = &pgxotel.QueryTracer{
-		Name: "example-api",
-	}
+	config.ConnConfig.Tracer = pgxotel.New(
+		pgxotel.WithScopeName("example-api"),
+	)
 
 	conn, err := pgxpool.NewWithConfig(context.TODO(), config)
 	if err != nil {
