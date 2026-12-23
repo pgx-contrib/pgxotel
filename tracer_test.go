@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 
 	pgx "github.com/jackc/pgx/v5"
 	pgconn "github.com/jackc/pgx/v5/pgconn"
@@ -41,6 +42,14 @@ func findAttr(attrs []attribute.KeyValue, key string) *attribute.KeyValue {
 		}
 	}
 	return nil
+}
+
+type ptrStringer struct {
+	val string
+}
+
+func (p *ptrStringer) String() string {
+	return "ptr:" + p.val
 }
 
 var _ = Describe("pgxotel unit tests", func() {
@@ -86,6 +95,18 @@ var _ = Describe("pgxotel unit tests", func() {
 
 	// -------------------------------------------------------------------------
 	Describe("tracer() and provider options", func() {
+		It("uses the default scope name when WithScopeName is not provided", func() {
+			t := New()
+			ctx := context.Background()
+
+			qCtx := t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT 1"})
+			t.TraceQueryEnd(qCtx, nil, pgx.TraceQueryEndData{CommandTag: pgconn.NewCommandTag("SELECT 1")})
+
+			s := findSpanByName(exporter.GetSpans(), "SELECT")
+			Expect(s).NotTo(BeNil())
+			Expect(s.InstrumentationScope.Name).To(Equal("github.com/pgx-contrib/pgxotel"))
+		})
+
 		It("returns a non-nil tracer using the configured scope name and options", func() {
 			t := New(
 				WithScopeName("custom-scope"),
@@ -149,6 +170,7 @@ var _ = Describe("pgxotel unit tests", func() {
 				Expect(qt.spanName(qt.cfg(), sql)).To(Equal(expected))
 			},
 			Entry("-- name: comment", "-- name: FindUser\nSELECT 1", "FindUser"),
+			Entry("leading newline before -- name: comment", "\n  -- name: LeadingNewline\nSELECT 1", "LeadingNewline"),
 			Entry("SELECT keyword", "SELECT id FROM users", "SELECT"),
 			Entry("INSERT keyword", "INSERT INTO users VALUES ($1)", "INSERT"),
 			Entry("UPDATE keyword", "UPDATE users SET name=$1", "UPDATE"),
@@ -164,10 +186,10 @@ var _ = Describe("pgxotel unit tests", func() {
 			Expect(t.spanName(t.cfg(), "-- name: FindUser\nSELECT 1")).To(Equal("SELECT"))
 		})
 
-		It("supports custom regexp via WithNameRegexp and ignores nil", func() {
-			re := regexp.MustCompile(`/\*\s*op:\s*(\w+)\s*\*/`)
+		It("supports custom regexp via WithNameRegexp with multiple capture groups and ignores nil", func() {
+			re := regexp.MustCompile(`/\*\s*op:\s*(\w+)(?::(\w+))?\s*\*/`)
 			t := New(WithNameRegexp(re), WithNameRegexp(nil))
-			Expect(t.spanName(t.cfg(), "/* op: LoadOrder */ SELECT 1")).To(Equal("LoadOrder"))
+			Expect(t.spanName(t.cfg(), "/* op: LoadOrder:v2 */ SELECT 1")).To(Equal("LoadOrder"))
 			Expect(t.spanName(t.cfg(), "-- name: Ignored\nSELECT 1")).To(Equal("SELECT"))
 		})
 	})
@@ -254,6 +276,16 @@ var _ = Describe("pgxotel unit tests", func() {
 			Expect(hasException).To(BeTrue())
 		})
 
+		It("records db.response.status_code when error is a *pgconn.PgError", func() {
+			pgErr := fmt.Errorf("insert failed: %w", &pgconn.PgError{Code: "23505", Message: "duplicate key value"})
+			qt.stop(qt.cfg(), makeSpan(), pgErr)
+			s := exporter.GetSpans()[0]
+			Expect(s.Status.Code).To(Equal(codes.Error))
+			codeAttr := findAttr(s.Attributes, "db.response.status_code")
+			Expect(codeAttr).NotTo(BeNil())
+			Expect(codeAttr.Value.AsString()).To(Equal("23505"))
+		})
+
 		It("replaces ignored errors with WithIgnoreErrors", func() {
 			customErr := errors.New("custom benign")
 			t := New(WithIgnoreErrors(nil, customErr))
@@ -318,6 +350,16 @@ var _ = Describe("pgxotel unit tests", func() {
 			Expect(findAttr(attrs, "server.port")).To(BeNil())
 		})
 
+		It("omits empty database, host, and zero port in baseAttrs", func() {
+			emptyCfg := &pgx.ConnConfig{}
+			attrs := qt.baseAttrs(qt.cfg(), emptyCfg, nil)
+
+			Expect(findAttr(attrs, "db.system.name")).NotTo(BeNil())
+			Expect(findAttr(attrs, "db.namespace")).To(BeNil())
+			Expect(findAttr(attrs, "server.address")).To(BeNil())
+			Expect(findAttr(attrs, "server.port")).To(BeNil())
+		})
+
 		It("safely handles WithPID(true) when conn is nil", func() {
 			t := New(WithPID(true))
 			attrs := t.baseAttrs(t.cfg(), connConfig, nil)
@@ -328,18 +370,37 @@ var _ = Describe("pgxotel unit tests", func() {
 	// -------------------------------------------------------------------------
 	Describe("operationName() and WithCommandTag", func() {
 		DescribeTable("maps CommandTag to db.operation.name",
-			func(tagStr, expectedOp string) {
-				kv := qt.operationName(pgconn.NewCommandTag(tagStr))
-				Expect(string(kv.Key)).To(Equal("db.operation.name"))
-				Expect(kv.Value.AsString()).To(Equal(expectedOp))
+			func(tagStr, expectedOp string, expectedOK bool) {
+				kv, ok := qt.operationName(pgconn.NewCommandTag(tagStr))
+				Expect(ok).To(Equal(expectedOK))
+				if expectedOK {
+					Expect(string(kv.Key)).To(Equal("db.operation.name"))
+					Expect(kv.Value.AsString()).To(Equal(expectedOp))
+				}
 			},
-			Entry("SELECT", "SELECT 5", "SELECT"),
-			Entry("INSERT", "INSERT 0 1", "INSERT"),
-			Entry("UPDATE", "UPDATE 3", "UPDATE"),
-			Entry("DELETE", "DELETE 2", "DELETE"),
-			Entry("COPY → UNKNOWN", "COPY 10", "UNKNOWN"),
-			Entry("empty → UNKNOWN", "", "UNKNOWN"),
+			Entry("SELECT", "SELECT 5", "SELECT", true),
+			Entry("INSERT", "INSERT 0 1", "INSERT", true),
+			Entry("UPDATE", "UPDATE 3", "UPDATE", true),
+			Entry("DELETE", "DELETE 2", "DELETE", true),
+			Entry("COPY", "COPY 10", "COPY", true),
+			Entry("BEGIN", "BEGIN", "BEGIN", true),
+			Entry("COMMIT", "COMMIT", "COMMIT", true),
+			Entry("CREATE TABLE", "CREATE TABLE", "CREATE", true),
+			Entry("TRUNCATE TABLE", "TRUNCATE TABLE", "TRUNCATE", true),
+			Entry("empty tag omitted", "", "", false),
+			Entry("whitespace-only tag omitted", "   ", "", false),
 		)
+
+		It("omits db.operation.name when CommandTag is empty", func() {
+			ctx := context.Background()
+
+			qCtx := qt.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT 1"})
+			qt.TraceQueryEnd(qCtx, nil, pgx.TraceQueryEndData{CommandTag: pgconn.NewCommandTag("")})
+
+			s := findSpanByName(exporter.GetSpans(), "SELECT")
+			Expect(s).NotTo(BeNil())
+			Expect(findAttr(s.Attributes, "db.operation.name")).To(BeNil())
+		})
 
 		It("omits db.operation.name when WithCommandTag(false)", func() {
 			t := New(WithCommandTag(false))
@@ -402,7 +463,26 @@ var _ = Describe("pgxotel unit tests", func() {
 				"SELECT id\n\n   \nFROM users",
 				"SELECT id FROM users",
 			),
+			Entry("preserves -- inside single-quoted string literal",
+				"SELECT '-- not a comment' -- real comment",
+				"SELECT '-- not a comment'",
+			),
+			Entry("handles escaped single quotes with -- inside literal",
+				"SELECT 'it''s -- still a string' -- trailing comment",
+				"SELECT 'it''s -- still a string'",
+			),
+			Entry("handles empty single-quoted literal before comment",
+				"SELECT '' -- comment after empty string",
+				"SELECT ''",
+			),
 		)
+
+		It("handles lines longer than 64 KiB without truncation", func() {
+			longVal := strings.Repeat("a", 70*1024)
+			input := fmt.Sprintf("SELECT '%s' -- trailing comment\nFROM dual", longVal)
+			got := sanitizeSQL(input)
+			Expect(got).To(Equal(fmt.Sprintf("SELECT '%s' FROM dual", longVal)))
+		})
 	})
 
 	// -------------------------------------------------------------------------
@@ -442,6 +522,26 @@ var _ = Describe("pgxotel unit tests", func() {
 			Expect(findAttr(attrs, "db.query.parameter.3").Value.AsString()).To(Equal("7"))
 			Expect(findAttr(attrs, "db.query.parameter.4").Value.AsString()).To(Equal("<nil>"))
 		})
+
+		It("uses pointer-receiver fmt.Stringer before dereferencing and truncates >64 byte slices", func() {
+			t := New(WithArgs(true))
+			ps := &ptrStringer{val: "custom-stringer"}
+			var nilPS *ptrStringer
+			shortBytes := []byte{0xde, 0xad, 0xbe, 0xef}
+			longBytes := make([]byte, 80)
+			for i := range longBytes {
+				longBytes[i] = byte(i)
+			}
+
+			attrs := t.appendArgs(t.cfg(), nil, []any{ps, nilPS, shortBytes, longBytes})
+			Expect(attrs).To(HaveLen(4))
+			Expect(findAttr(attrs, "db.query.parameter.1").Value.AsString()).To(Equal("ptr:custom-stringer"))
+			Expect(findAttr(attrs, "db.query.parameter.2").Value.AsString()).To(Equal("<nil>"))
+			Expect(findAttr(attrs, "db.query.parameter.3").Value.AsString()).To(Equal("deadbeef"))
+			longFormatted := findAttr(attrs, "db.query.parameter.4").Value.AsString()
+			Expect(longFormatted).To(HaveSuffix("... (80 bytes)"))
+			Expect(len(longFormatted)).To(Equal(64*2 + len("... (80 bytes)")))
+		})
 	})
 
 	// -------------------------------------------------------------------------
@@ -454,12 +554,15 @@ var _ = Describe("pgxotel unit tests", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("non-recording parent context returns same ctx, no spans exported", func() {
+		It("creates a root span when no parent span exists in context", func() {
 			ctx := context.Background()
-			result := qt.TraceConnectStart(ctx, pgx.TraceConnectStartData{ConnConfig: connConfig})
-			Expect(result).To(Equal(ctx))
-			qt.TraceConnectEnd(result, pgx.TraceConnectEndData{})
-			Expect(exporter.GetSpans()).To(BeEmpty())
+			ctx = qt.TraceConnectStart(ctx, pgx.TraceConnectStartData{ConnConfig: connConfig})
+			qt.TraceConnectEnd(ctx, pgx.TraceConnectEndData{})
+
+			s := findSpanByName(exporter.GetSpans(), "Connect")
+			Expect(s).NotTo(BeNil())
+			Expect(s.Parent.IsValid()).To(BeFalse())
+			Expect(s.SpanKind).To(Equal(trace.SpanKindClient))
 		})
 
 		It("recording parent creates a child span named Connect with SpanKindClient", func() {
@@ -517,23 +620,46 @@ var _ = Describe("pgxotel unit tests", func() {
 
 	// -------------------------------------------------------------------------
 	Describe("TracePrepare / TraceQuery / TraceCopyFrom / TraceBatch unit paths", func() {
-		It("bails out on non-recording parent contexts for all trace methods including TraceBatchQuery", func() {
+		It("creates root spans without a parent span when TracerProvider samples", func() {
 			ctx := context.Background()
 
-			Expect(qt.TracePrepareStart(ctx, nil, pgx.TracePrepareStartData{SQL: "SELECT 1"})).To(Equal(ctx))
-			qt.TracePrepareEnd(ctx, nil, pgx.TracePrepareEndData{})
+			pCtx := qt.TracePrepareStart(ctx, nil, pgx.TracePrepareStartData{SQL: "SELECT 1"})
+			qt.TracePrepareEnd(pCtx, nil, pgx.TracePrepareEndData{})
 
-			Expect(qt.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT 1"})).To(Equal(ctx))
-			qt.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{})
+			qCtx := qt.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT 1"})
+			qt.TraceQueryEnd(qCtx, nil, pgx.TraceQueryEndData{CommandTag: pgconn.NewCommandTag("SELECT 1")})
 
-			Expect(qt.TraceCopyFromStart(ctx, nil, pgx.TraceCopyFromStartData{TableName: pgx.Identifier{"users"}})).To(Equal(ctx))
-			qt.TraceCopyFromEnd(ctx, nil, pgx.TraceCopyFromEndData{})
+			cCtx := qt.TraceCopyFromStart(ctx, nil, pgx.TraceCopyFromStartData{TableName: pgx.Identifier{"users"}})
+			qt.TraceCopyFromEnd(cCtx, nil, pgx.TraceCopyFromEndData{CommandTag: pgconn.NewCommandTag("COPY 2")})
 
-			Expect(qt.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{})).To(Equal(ctx))
-			qt.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{SQL: "SELECT 1"})
-			qt.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
+			bCtx := qt.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{})
+			qt.TraceBatchQuery(bCtx, nil, pgx.TraceBatchQueryData{SQL: "INSERT INTO t VALUES (1)", CommandTag: pgconn.NewCommandTag("INSERT 0 1")})
+			qt.TraceBatchEnd(bCtx, nil, pgx.TraceBatchEndData{})
 
-			Expect(exporter.GetSpans()).To(BeEmpty())
+			spans := exporter.GetSpans()
+			Expect(spans).To(HaveLen(5))
+			for _, s := range spans {
+				if s.Name != "INSERT" {
+					Expect(s.Parent.IsValid()).To(BeFalse())
+				}
+			}
+		})
+
+		It("exports no spans when TracerProvider uses NeverSample", func() {
+			neverExporter := tracetest.NewInMemoryExporter()
+			neverTP := sdktrace.NewTracerProvider(
+				sdktrace.WithSampler(sdktrace.NeverSample()),
+				sdktrace.WithSyncer(neverExporter),
+			)
+			defer neverTP.Shutdown(context.Background()) //nolint:errcheck
+
+			t := New(WithTracerProvider(neverTP))
+			ctx := context.Background()
+
+			qCtx := t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT 1"})
+			t.TraceQueryEnd(qCtx, nil, pgx.TraceQueryEndData{CommandTag: pgconn.NewCommandTag("SELECT 1")})
+
+			Expect(neverExporter.GetSpans()).To(BeEmpty())
 		})
 
 		It("records Prepare, Query, CopyFrom, and Batch spans with configured options", func() {
@@ -573,7 +699,7 @@ var _ = Describe("pgxotel unit tests", func() {
 			copySpan := findSpanByName(spans, "Copy")
 			Expect(copySpan).NotTo(BeNil())
 			Expect(findAttr(copySpan.Attributes, "db.collection.name").Value.AsString()).To(Equal(`"public"."users"`))
-			Expect(findAttr(copySpan.Attributes, "db.operation.name").Value.AsString()).To(Equal("UNKNOWN"))
+			Expect(findAttr(copySpan.Attributes, "db.operation.name").Value.AsString()).To(Equal("COPY"))
 
 			batchSpan := findSpanByName(spans, "BatchStart")
 			Expect(batchSpan).NotTo(BeNil())

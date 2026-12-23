@@ -32,9 +32,12 @@ jobs:
           skipPush: true
 
 
+      - name: Run Vet
+        run: nix develop --command go vet ./...
+
       - name: Run Tests
         run: |
-          nix develop --command go tool ginkgo run -r \
+          nix develop --command go tool ginkgo run -r --race \
             -coverprofile=coverage.out -covermode=atomic ./...
 
       - name: Run Octocov

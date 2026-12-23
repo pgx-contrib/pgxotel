@@ -8,9 +8,11 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+const defaultScopeName = "github.com/pgx-contrib/pgxotel"
+
 // defaultNameRegexp is the default regular expression used to extract the
 // operation name from a SQL query comment.
-var defaultNameRegexp = regexp.MustCompile(`^--\s+name:\s+(\w+)`)
+var defaultNameRegexp = regexp.MustCompile(`^\s*--\s+name:\s+(\w+)`)
 
 // Option configures a [QueryTracer].
 type Option func(*config)
@@ -36,6 +38,7 @@ var defaultConfig = newConfig()
 
 func newConfig(opts ...Option) *config {
 	cfg := &config{
+		scopeName:          defaultScopeName,
 		nameRegexp:         defaultNameRegexp,
 		withQueryName:      true,
 		withConnectionInfo: true,
