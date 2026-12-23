@@ -3,12 +3,18 @@ package pgxotel
 import (
 	"database/sql"
 	"regexp"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
 
 const defaultScopeName = "github.com/pgx-contrib/pgxotel"
+
+// defaultMetricBuckets are the OpenTelemetry database semantic convention
+// histogram bucket boundaries (in seconds) for db.client.operation.duration.
+var defaultMetricBuckets = []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10}
 
 // defaultNameRegexp is the default regular expression used to extract the
 // operation name from a SQL query comment.
@@ -19,8 +25,10 @@ type Option func(*config)
 
 type config struct {
 	tracerProvider trace.TracerProvider
+	meterProvider  metric.MeterProvider
 	scopeName      string
 	tracerOptions  []trace.TracerOption
+	meterOptions   []metric.MeterOption
 	nameRegexp     *regexp.Regexp
 
 	withSQL            bool
@@ -29,6 +37,8 @@ type config struct {
 	withConnectionInfo bool
 	withCommandTag     bool
 	withPID            bool
+	withMetrics        bool
+	metricBuckets      []float64
 
 	ignoreErrors []error
 	filters      []Filter
@@ -43,6 +53,8 @@ func newConfig(opts ...Option) *config {
 		withQueryName:      true,
 		withConnectionInfo: true,
 		withCommandTag:     true,
+		withMetrics:        true,
+		metricBuckets:      defaultMetricBuckets,
 		ignoreErrors:       []error{sql.ErrNoRows, pgx.ErrNoRows},
 	}
 	for _, opt := range opts {
@@ -63,10 +75,51 @@ func WithTracerProvider(tp trace.TracerProvider) Option {
 }
 
 // WithScopeName sets the instrumentation scope name passed to
-// [trace.TracerProvider.Tracer].
+// [trace.TracerProvider.Tracer] and [metric.MeterProvider.Meter].
 func WithScopeName(name string) Option {
 	return func(c *config) {
 		c.scopeName = name
+	}
+}
+
+// WithMeterProvider sets the [metric.MeterProvider] used to create meters for
+// query metrics. When nil or unset, [otel.GetMeterProvider] is resolved
+// dynamically.
+func WithMeterProvider(mp metric.MeterProvider) Option {
+	return func(c *config) {
+		c.meterProvider = mp
+	}
+}
+
+// WithMeterOptions appends additional [metric.MeterOption] values passed to
+// [metric.MeterProvider.Meter].
+func WithMeterOptions(opts ...metric.MeterOption) Option {
+	return func(c *config) {
+		for _, opt := range opts {
+			if opt != nil {
+				c.meterOptions = append(c.meterOptions, opt)
+			}
+		}
+	}
+}
+
+// WithMetrics enables or disables recording OpenTelemetry query duration
+// metrics (db.client.operation.duration) on Query, CopyFrom, and Batch
+// operations (enabled by default).
+func WithMetrics(enabled bool) Option {
+	return func(c *config) {
+		c.withMetrics = enabled
+	}
+}
+
+// WithMetricBuckets overrides the explicit histogram bucket boundaries (in
+// seconds) for db.client.operation.duration. Passing nil or an empty slice is
+// ignored, retaining the OpenTelemetry database semantic convention defaults.
+func WithMetricBuckets(buckets []float64) Option {
+	return func(c *config) {
+		if len(buckets) > 0 {
+			c.metricBuckets = slices.Clone(buckets)
+		}
 	}
 }
 

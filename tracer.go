@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	pgx "github.com/jackc/pgx/v5"
 	pgconn "github.com/jackc/pgx/v5/pgconn"
@@ -28,9 +29,10 @@ var (
 
 type spanContextKey struct{}
 
-// QueryTracer instruments pgx with OpenTelemetry tracing.
+// QueryTracer instruments pgx with OpenTelemetry tracing and metrics.
 type QueryTracer struct {
-	config *config
+	config    *config
+	histCache atomic.Pointer[cachedHistogram]
 }
 
 // New returns a [QueryTracer] configured with the given options.
@@ -83,7 +85,7 @@ func (t *QueryTracer) TracePrepareStart(ctx context.Context, conn *pgx.Conn, dat
 		return clearSpan(ctx)
 	}
 	attrs := t.baseAttrs(cfg, connConfig(conn), conn)
-	name, kv := t.sqlSpanInfo(cfg, data.SQL)
+	name, _, kv := t.sqlSpanInfo(cfg, data.SQL)
 	if kv != nil {
 		attrs = append(attrs, *kv)
 	}
@@ -104,67 +106,92 @@ func (t *QueryTracer) TracePrepareEnd(ctx context.Context, conn *pgx.Conn, data 
 func (t *QueryTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	cfg := t.cfg()
 	if !t.shouldTrace(ctx, cfg, "Query", data.SQL) {
-		return clearSpan(ctx)
+		return clearState(ctx)
 	}
-	attrs := t.baseAttrs(cfg, connConfig(conn), conn)
-	name, kv := t.sqlSpanInfo(cfg, data.SQL)
+	connCfg := connConfig(conn)
+	attrs := t.baseAttrs(cfg, connCfg, conn)
+	name, metricOp, kv := t.sqlSpanInfo(cfg, data.SQL)
 	if kv != nil {
 		attrs = append(attrs, *kv)
 	}
 	attrs = t.appendArgs(cfg, attrs, data.Args)
 	ctx, _ = t.start(ctx, name, attrs)
+	ctx = t.startMetric(ctx, cfg, metricOp, t.metricBaseAttrs(cfg, connCfg))
 	return ctx
 }
 
 // TraceQueryEnd implements [pgx.QueryTracer].
 func (t *QueryTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
-	span := spanFromContext(ctx)
-	if span == nil {
-		return
-	}
 	cfg := t.cfg()
-	if cfg.withCommandTag {
-		if kv, ok := t.operationName(data.CommandTag); ok {
-			span.SetAttributes(kv)
+	if span := spanFromContext(ctx); span != nil {
+		if cfg.withCommandTag {
+			if kv, ok := t.operationName(data.CommandTag); ok {
+				span.SetAttributes(kv)
+			}
 		}
+		t.stop(cfg, span, data.Err)
 	}
-	t.stop(cfg, span, data.Err)
+	if ms := metricStateFromContext(ctx); ms != nil {
+		opName := ms.opName
+		if opName == "" {
+			if cfg.withCommandTag {
+				if verb, ok := commandTagVerb(data.CommandTag); ok {
+					opName = verb
+				}
+			}
+			if opName == "" {
+				opName = "db.query"
+			}
+		}
+		t.recordDuration(ctx, cfg, ms, opName, data.Err)
+	}
 }
 
 // TraceCopyFromStart implements [pgx.CopyFromTracer].
 func (t *QueryTracer) TraceCopyFromStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceCopyFromStartData) context.Context {
 	cfg := t.cfg()
 	if !t.shouldTrace(ctx, cfg, "CopyFrom", "") {
-		return clearSpan(ctx)
+		return clearState(ctx)
 	}
-	attrs := t.baseAttrs(cfg, connConfig(conn), conn)
-	attrs = append(attrs, t.collection(data.TableName))
+	connCfg := connConfig(conn)
+	collectionAttr := t.collection(data.TableName)
+	attrs := t.baseAttrs(cfg, connCfg, conn)
+	attrs = append(attrs, collectionAttr)
 	ctx, _ = t.start(ctx, "Copy", attrs)
+	if cfg.withMetrics {
+		metricAttrs := append(t.metricBaseAttrs(cfg, connCfg), collectionAttr)
+		ctx = t.startMetric(ctx, cfg, "COPY", metricAttrs)
+	} else {
+		ctx = clearMetricState(ctx)
+	}
 	return ctx
 }
 
 // TraceCopyFromEnd implements [pgx.CopyFromTracer].
 func (t *QueryTracer) TraceCopyFromEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceCopyFromEndData) {
-	span := spanFromContext(ctx)
-	if span == nil {
-		return
-	}
 	cfg := t.cfg()
-	if cfg.withCommandTag {
-		if kv, ok := t.operationName(data.CommandTag); ok {
-			span.SetAttributes(kv)
+	if span := spanFromContext(ctx); span != nil {
+		if cfg.withCommandTag {
+			if kv, ok := t.operationName(data.CommandTag); ok {
+				span.SetAttributes(kv)
+			}
 		}
+		t.stop(cfg, span, data.Err)
 	}
-	t.stop(cfg, span, data.Err)
+	if ms := metricStateFromContext(ctx); ms != nil {
+		t.recordDuration(ctx, cfg, ms, ms.opName, data.Err)
+	}
 }
 
 // TraceBatchStart implements [pgx.BatchTracer].
 func (t *QueryTracer) TraceBatchStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
 	cfg := t.cfg()
 	if !t.shouldTrace(ctx, cfg, "BatchStart", "") {
-		return clearSpan(ctx)
+		return clearState(ctx)
 	}
-	ctx, _ = t.start(ctx, "BatchStart", t.baseAttrs(cfg, connConfig(conn), conn))
+	connCfg := connConfig(conn)
+	ctx, _ = t.start(ctx, "BatchStart", t.baseAttrs(cfg, connCfg, conn))
+	ctx = t.startMetric(ctx, cfg, "BATCH", t.metricBaseAttrs(cfg, connCfg))
 	return ctx
 }
 
@@ -174,13 +201,18 @@ func (t *QueryTracer) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data 
 	if !t.shouldTrace(ctx, cfg, "BatchQuery", data.SQL) {
 		return
 	}
+	if data.Err != nil {
+		if ms := metricStateFromContext(ctx); ms != nil && ms.batchErr == nil && !isIgnoredError(cfg, data.Err) {
+			ms.batchErr = data.Err
+		}
+	}
 	attrs := t.baseAttrs(cfg, connConfig(conn), conn)
 	if cfg.withCommandTag {
 		if kv, ok := t.operationName(data.CommandTag); ok {
 			attrs = append(attrs, kv)
 		}
 	}
-	name, kv := t.sqlSpanInfo(cfg, data.SQL)
+	name, _, kv := t.sqlSpanInfo(cfg, data.SQL)
 	if kv != nil {
 		attrs = append(attrs, *kv)
 	}
@@ -191,11 +223,17 @@ func (t *QueryTracer) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data 
 
 // TraceBatchEnd implements [pgx.BatchTracer].
 func (t *QueryTracer) TraceBatchEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchEndData) {
-	span := spanFromContext(ctx)
-	if span == nil {
-		return
+	cfg := t.cfg()
+	if span := spanFromContext(ctx); span != nil {
+		t.stop(cfg, span, data.Err)
 	}
-	t.stop(t.cfg(), span, data.Err)
+	if ms := metricStateFromContext(ctx); ms != nil {
+		err := data.Err
+		if err == nil || isIgnoredError(cfg, err) {
+			err = ms.batchErr
+		}
+		t.recordDuration(ctx, cfg, ms, ms.opName, err)
+	}
 }
 
 // tracer resolves the OpenTelemetry Tracer for the current call.
@@ -231,28 +269,37 @@ func (t *QueryTracer) queryName(cfg *config, sql string) (string, bool) {
 	return "", false
 }
 
-func spanNameFromSQL(sanitized string) string {
+func sqlKeyword(sanitized string) (string, bool) {
 	if match := keywordPattern.FindStringSubmatch(sanitized); len(match) >= 2 && match[1] != "" {
-		return strings.ToUpper(match[1])
+		return strings.ToUpper(match[1]), true
+	}
+	return "", false
+}
+
+func spanNameFromSQL(sanitized string) string {
+	if kw, ok := sqlKeyword(sanitized); ok {
+		return kw
 	}
 	return "db.query"
 }
 
-func (t *QueryTracer) sqlSpanInfo(cfg *config, rawSQL string) (string, *attribute.KeyValue) {
+func (t *QueryTracer) sqlSpanInfo(cfg *config, rawSQL string) (spanName, metricOp string, textAttr *attribute.KeyValue) {
 	var sanitized string
-	var textAttr *attribute.KeyValue
 	if cfg.withSQL {
 		sanitized = sanitizeSQL(rawSQL)
 		kv := semconv.DBQueryText(sanitized)
 		textAttr = &kv
 	}
 	if name, ok := t.queryName(cfg, rawSQL); ok {
-		return name, textAttr
+		return name, name, textAttr
 	}
 	if !cfg.withSQL {
 		sanitized = sanitizeSQL(rawSQL)
 	}
-	return spanNameFromSQL(sanitized), textAttr
+	if kw, ok := sqlKeyword(sanitized); ok {
+		return kw, kw, textAttr
+	}
+	return "db.query", "", textAttr
 }
 
 func (t *QueryTracer) shouldTrace(ctx context.Context, cfg *config, message, sql string) bool {
@@ -281,13 +328,8 @@ func (t *QueryTracer) start(ctx context.Context, name string, attrs []attribute.
 
 func (t *QueryTracer) stop(cfg *config, span trace.Span, err error) {
 	defer span.End()
-	if err == nil {
+	if err == nil || isIgnoredError(cfg, err) {
 		return
-	}
-	for _, ignored := range cfg.ignoreErrors {
-		if errors.Is(err, ignored) {
-			return
-		}
 	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code != "" {
@@ -319,13 +361,21 @@ func (t *QueryTracer) baseAttrs(cfg *config, connCfg *pgx.ConnConfig, conn *pgx.
 	return attrs
 }
 
-func (t *QueryTracer) operationName(command pgconn.CommandTag) (attribute.KeyValue, bool) {
+func commandTagVerb(command pgconn.CommandTag) (string, bool) {
 	tag := strings.TrimSpace(command.String())
 	if tag == "" {
-		return attribute.KeyValue{}, false
+		return "", false
 	}
 	verb, _, _ := strings.Cut(tag, " ")
-	return semconv.DBOperationName(strings.ToUpper(verb)), true
+	return strings.ToUpper(verb), true
+}
+
+func (t *QueryTracer) operationName(command pgconn.CommandTag) (attribute.KeyValue, bool) {
+	verb, ok := commandTagVerb(command)
+	if !ok {
+		return attribute.KeyValue{}, false
+	}
+	return semconv.DBOperationName(verb), true
 }
 
 func (t *QueryTracer) collection(name pgx.Identifier) attribute.KeyValue {
@@ -409,6 +459,10 @@ func clearSpan(ctx context.Context) context.Context {
 		return context.WithValue(ctx, spanContextKey{}, nil)
 	}
 	return ctx
+}
+
+func clearState(ctx context.Context) context.Context {
+	return clearMetricState(clearSpan(ctx))
 }
 
 // sanitizeSQL strips SQL line comments outside single-quoted string literals
