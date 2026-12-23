@@ -160,6 +160,25 @@ var _ = Describe("Filters", func() {
 		Expect(exporter.GetSpans()[0].Name).To(Equal("BatchStart"))
 	})
 
+	It("ignores empty patterns in IgnoreSQLContains", func() {
+		qt := pgxotel.New(
+			pgxotel.WithTracerProvider(tp),
+			pgxotel.IgnoreSQLContains("", "pg_stat"),
+		)
+
+		ctx := context.Background()
+
+		q1 := qt.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT * FROM users"})
+		qt.TraceQueryEnd(q1, nil, pgx.TraceQueryEndData{})
+
+		q2 := qt.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT * FROM pg_stat_activity"})
+		qt.TraceQueryEnd(q2, nil, pgx.TraceQueryEndData{})
+
+		spans := exporter.GetSpans()
+		Expect(spans).To(HaveLen(1))
+		Expect(spans[0].Name).To(Equal("SELECT"))
+	})
+
 	It("safely ignores nil filter functions", func() {
 		qt := pgxotel.New(
 			pgxotel.WithTracerProvider(tp),

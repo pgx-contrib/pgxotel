@@ -61,9 +61,14 @@ func IgnoreEvent(messages ...string) Option {
 }
 
 // IgnoreSQLContains suppresses events whose SQL contains any of substrs.
-// Events without a SQL statement are not suppressed.
+// Empty patterns are ignored. Events without a SQL statement are not suppressed.
 func IgnoreSQLContains(substrs ...string) Option {
-	patterns := slices.Clone(substrs)
+	patterns := make([]string, 0, len(substrs))
+	for _, s := range substrs {
+		if s != "" {
+			patterns = append(patterns, s)
+		}
+	}
 	return WithFilter(func(_ context.Context, event Event) bool {
 		if event.SQL == "" {
 			return true

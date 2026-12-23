@@ -1,7 +1,6 @@
 package pgxotel
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -54,9 +53,6 @@ func (t *QueryTracer) cfg() *config {
 
 // TraceConnectStart implements [pgx.ConnectTracer].
 func (t *QueryTracer) TraceConnectStart(ctx context.Context, data pgx.TraceConnectStartData) context.Context {
-	if !trace.SpanFromContext(ctx).IsRecording() {
-		return ctx
-	}
 	cfg := t.cfg()
 	if !t.shouldTrace(ctx, cfg, "Connect", "") {
 		return clearSpan(ctx)
@@ -71,23 +67,27 @@ func (t *QueryTracer) TraceConnectEnd(ctx context.Context, data pgx.TraceConnect
 	if span == nil {
 		return
 	}
-	t.stop(t.cfg(), span, data.Err)
+	cfg := t.cfg()
+	if cfg.withPID && data.Conn != nil && data.Conn.PgConn() != nil {
+		if pid := data.Conn.PgConn().PID(); pid != 0 {
+			span.SetAttributes(attribute.Int64("db.postgresql.pid", int64(pid)))
+		}
+	}
+	t.stop(cfg, span, data.Err)
 }
 
 // TracePrepareStart implements [pgx.PrepareTracer].
 func (t *QueryTracer) TracePrepareStart(ctx context.Context, conn *pgx.Conn, data pgx.TracePrepareStartData) context.Context {
-	if !trace.SpanFromContext(ctx).IsRecording() {
-		return ctx
-	}
 	cfg := t.cfg()
 	if !t.shouldTrace(ctx, cfg, "Prepare", data.SQL) {
 		return clearSpan(ctx)
 	}
 	attrs := t.baseAttrs(cfg, connConfig(conn), conn)
-	if kv := t.queryText(cfg, data.SQL); kv != nil {
+	name, kv := t.sqlSpanInfo(cfg, data.SQL)
+	if kv != nil {
 		attrs = append(attrs, *kv)
 	}
-	ctx, _ = t.start(ctx, t.spanName(cfg, data.SQL), attrs)
+	ctx, _ = t.start(ctx, name, attrs)
 	return ctx
 }
 
@@ -102,19 +102,17 @@ func (t *QueryTracer) TracePrepareEnd(ctx context.Context, conn *pgx.Conn, data 
 
 // TraceQueryStart implements [pgx.QueryTracer].
 func (t *QueryTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if !trace.SpanFromContext(ctx).IsRecording() {
-		return ctx
-	}
 	cfg := t.cfg()
 	if !t.shouldTrace(ctx, cfg, "Query", data.SQL) {
 		return clearSpan(ctx)
 	}
 	attrs := t.baseAttrs(cfg, connConfig(conn), conn)
-	if kv := t.queryText(cfg, data.SQL); kv != nil {
+	name, kv := t.sqlSpanInfo(cfg, data.SQL)
+	if kv != nil {
 		attrs = append(attrs, *kv)
 	}
 	attrs = t.appendArgs(cfg, attrs, data.Args)
-	ctx, _ = t.start(ctx, t.spanName(cfg, data.SQL), attrs)
+	ctx, _ = t.start(ctx, name, attrs)
 	return ctx
 }
 
@@ -126,16 +124,15 @@ func (t *QueryTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pg
 	}
 	cfg := t.cfg()
 	if cfg.withCommandTag {
-		span.SetAttributes(t.operationName(data.CommandTag))
+		if kv, ok := t.operationName(data.CommandTag); ok {
+			span.SetAttributes(kv)
+		}
 	}
 	t.stop(cfg, span, data.Err)
 }
 
 // TraceCopyFromStart implements [pgx.CopyFromTracer].
 func (t *QueryTracer) TraceCopyFromStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceCopyFromStartData) context.Context {
-	if !trace.SpanFromContext(ctx).IsRecording() {
-		return ctx
-	}
 	cfg := t.cfg()
 	if !t.shouldTrace(ctx, cfg, "CopyFrom", "") {
 		return clearSpan(ctx)
@@ -154,16 +151,15 @@ func (t *QueryTracer) TraceCopyFromEnd(ctx context.Context, conn *pgx.Conn, data
 	}
 	cfg := t.cfg()
 	if cfg.withCommandTag {
-		span.SetAttributes(t.operationName(data.CommandTag))
+		if kv, ok := t.operationName(data.CommandTag); ok {
+			span.SetAttributes(kv)
+		}
 	}
 	t.stop(cfg, span, data.Err)
 }
 
 // TraceBatchStart implements [pgx.BatchTracer].
 func (t *QueryTracer) TraceBatchStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
-	if !trace.SpanFromContext(ctx).IsRecording() {
-		return ctx
-	}
 	cfg := t.cfg()
 	if !t.shouldTrace(ctx, cfg, "BatchStart", "") {
 		return clearSpan(ctx)
@@ -174,22 +170,22 @@ func (t *QueryTracer) TraceBatchStart(ctx context.Context, conn *pgx.Conn, data 
 
 // TraceBatchQuery implements [pgx.BatchTracer].
 func (t *QueryTracer) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchQueryData) {
-	if !trace.SpanFromContext(ctx).IsRecording() {
-		return
-	}
 	cfg := t.cfg()
 	if !t.shouldTrace(ctx, cfg, "BatchQuery", data.SQL) {
 		return
 	}
 	attrs := t.baseAttrs(cfg, connConfig(conn), conn)
 	if cfg.withCommandTag {
-		attrs = append(attrs, t.operationName(data.CommandTag))
+		if kv, ok := t.operationName(data.CommandTag); ok {
+			attrs = append(attrs, kv)
+		}
 	}
-	if kv := t.queryText(cfg, data.SQL); kv != nil {
+	name, kv := t.sqlSpanInfo(cfg, data.SQL)
+	if kv != nil {
 		attrs = append(attrs, *kv)
 	}
 	attrs = t.appendArgs(cfg, attrs, data.Args)
-	_, span := t.start(ctx, t.spanName(cfg, data.SQL), attrs)
+	_, span := t.start(ctx, name, attrs)
 	t.stop(cfg, span, data.Err)
 }
 
@@ -220,15 +216,43 @@ var keywordPattern = regexp.MustCompile(`(?i)^\s*(SELECT|INSERT|UPDATE|DELETE|CO
 //   - first SQL keyword (SELECT, INSERT, …) → upper-cased keyword
 //   - anything else → "db.query"
 func (t *QueryTracer) spanName(cfg *config, sql string) string {
+	if name, ok := t.queryName(cfg, sql); ok {
+		return name
+	}
+	return spanNameFromSQL(sanitizeSQL(sql))
+}
+
+func (t *QueryTracer) queryName(cfg *config, sql string) (string, bool) {
 	if cfg.withQueryName && cfg.nameRegexp != nil {
-		if match := cfg.nameRegexp.FindStringSubmatch(sql); len(match) == 2 {
-			return match[1]
+		if match := cfg.nameRegexp.FindStringSubmatch(sql); len(match) >= 2 && match[1] != "" {
+			return match[1], true
 		}
 	}
-	if match := keywordPattern.FindStringSubmatch(sanitizeSQL(sql)); len(match) == 2 {
+	return "", false
+}
+
+func spanNameFromSQL(sanitized string) string {
+	if match := keywordPattern.FindStringSubmatch(sanitized); len(match) >= 2 && match[1] != "" {
 		return strings.ToUpper(match[1])
 	}
 	return "db.query"
+}
+
+func (t *QueryTracer) sqlSpanInfo(cfg *config, rawSQL string) (string, *attribute.KeyValue) {
+	var sanitized string
+	var textAttr *attribute.KeyValue
+	if cfg.withSQL {
+		sanitized = sanitizeSQL(rawSQL)
+		kv := semconv.DBQueryText(sanitized)
+		textAttr = &kv
+	}
+	if name, ok := t.queryName(cfg, rawSQL); ok {
+		return name, textAttr
+	}
+	if !cfg.withSQL {
+		sanitized = sanitizeSQL(rawSQL)
+	}
+	return spanNameFromSQL(sanitized), textAttr
 }
 
 func (t *QueryTracer) shouldTrace(ctx context.Context, cfg *config, message, sql string) bool {
@@ -265,6 +289,10 @@ func (t *QueryTracer) stop(cfg *config, span trace.Span, err error) {
 			return
 		}
 	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code != "" {
+		span.SetAttributes(semconv.DBResponseStatusCode(pgErr.Code))
+	}
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
 }
@@ -273,11 +301,15 @@ func (t *QueryTracer) baseAttrs(cfg *config, connCfg *pgx.ConnConfig, conn *pgx.
 	attrs := make([]attribute.KeyValue, 0, 5)
 	attrs = append(attrs, semconv.DBSystemNamePostgreSQL)
 	if cfg.withConnectionInfo && connCfg != nil {
-		attrs = append(attrs,
-			semconv.DBNamespace(connCfg.Database),
-			semconv.ServerAddress(connCfg.Host),
-			semconv.ServerPort(int(connCfg.Port)),
-		)
+		if connCfg.Database != "" {
+			attrs = append(attrs, semconv.DBNamespace(connCfg.Database))
+		}
+		if connCfg.Host != "" {
+			attrs = append(attrs, semconv.ServerAddress(connCfg.Host))
+		}
+		if connCfg.Port != 0 {
+			attrs = append(attrs, semconv.ServerPort(int(connCfg.Port)))
+		}
 	}
 	if cfg.withPID && conn != nil && conn.PgConn() != nil {
 		if pid := conn.PgConn().PID(); pid != 0 {
@@ -287,19 +319,13 @@ func (t *QueryTracer) baseAttrs(cfg *config, connCfg *pgx.ConnConfig, conn *pgx.
 	return attrs
 }
 
-func (t *QueryTracer) operationName(command pgconn.CommandTag) attribute.KeyValue {
-	name := "UNKNOWN"
-	switch {
-	case command.Select():
-		name = "SELECT"
-	case command.Insert():
-		name = "INSERT"
-	case command.Delete():
-		name = "DELETE"
-	case command.Update():
-		name = "UPDATE"
+func (t *QueryTracer) operationName(command pgconn.CommandTag) (attribute.KeyValue, bool) {
+	tag := strings.TrimSpace(command.String())
+	if tag == "" {
+		return attribute.KeyValue{}, false
 	}
-	return semconv.DBOperationName(name)
+	verb, _, _ := strings.Cut(tag, " ")
+	return semconv.DBOperationName(strings.ToUpper(verb)), true
 }
 
 func (t *QueryTracer) collection(name pgx.Identifier) attribute.KeyValue {
@@ -326,18 +352,44 @@ func (t *QueryTracer) appendArgs(cfg *config, attrs []attribute.KeyValue, args [
 	return attrs
 }
 
+const maxByteArgLen = 64
+
 func formatArg(arg any) string {
+	if arg == nil {
+		return "<nil>"
+	}
 	v := reflect.ValueOf(arg)
+	if v.Kind() == reflect.Pointer && v.IsNil() {
+		return "<nil>"
+	}
+	if s, ok := arg.(fmt.Stringer); ok {
+		return s.String()
+	}
 	for v.Kind() == reflect.Pointer {
 		if v.IsNil() {
 			return "<nil>"
+		}
+		if v.CanInterface() {
+			if s, ok := v.Interface().(fmt.Stringer); ok {
+				return s.String()
+			}
 		}
 		v = v.Elem()
 	}
 	if !v.IsValid() || !v.CanInterface() {
 		return fmt.Sprint(arg)
 	}
-	return fmt.Sprint(v.Interface())
+	val := v.Interface()
+	if s, ok := val.(fmt.Stringer); ok {
+		return s.String()
+	}
+	if b, ok := val.([]byte); ok {
+		if len(b) > maxByteArgLen {
+			return fmt.Sprintf("%x... (%d bytes)", b[:maxByteArgLen], len(b))
+		}
+		return fmt.Sprintf("%x", b)
+	}
+	return fmt.Sprint(val)
 }
 
 func connConfig(conn *pgx.Conn) *pgx.ConnConfig {
@@ -359,17 +411,15 @@ func clearSpan(ctx context.Context) context.Context {
 	return ctx
 }
 
-// sanitizeSQL strips SQL comments and collapses the query to a single line.
+// sanitizeSQL strips SQL line comments outside single-quoted string literals
+// and collapses the query to a single line without line-length limits.
 func sanitizeSQL(query string) string {
-	scanner := bufio.NewScanner(strings.NewReader(query))
 	var b strings.Builder
-	for scanner.Scan() {
-		text := strings.TrimSpace(scanner.Text())
-		if idx := strings.Index(text, "--"); idx == 0 {
-			continue
-		} else if idx > 0 {
-			text = strings.TrimSpace(text[:idx])
-		}
+	inQuote := false
+	for line := range strings.SplitSeq(query, "\n") {
+		text := strings.TrimSpace(line)
+		text, inQuote = stripLineComment(text, inQuote)
+		text = strings.TrimSpace(text)
 		if text == "" {
 			continue
 		}
@@ -379,4 +429,26 @@ func sanitizeSQL(query string) string {
 		b.WriteString(text)
 	}
 	return b.String()
+}
+
+func stripLineComment(line string, inQuote bool) (string, bool) {
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '\'':
+			if inQuote {
+				if i+1 < len(line) && line[i+1] == '\'' {
+					i++
+					continue
+				}
+				inQuote = false
+			} else {
+				inQuote = true
+			}
+		case '-':
+			if !inQuote && i+1 < len(line) && line[i+1] == '-' {
+				return line[:i], false
+			}
+		}
+	}
+	return line, inQuote
 }
