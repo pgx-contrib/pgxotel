@@ -335,6 +335,10 @@ func (t *QueryTracer) stop(cfg *config, span trace.Span, err error) {
 	if errors.As(err, &pgErr) && pgErr.Code != "" {
 		span.SetAttributes(semconv.DBResponseStatusCode(pgErr.Code))
 	}
+	if !cfg.withErrorText {
+		span.SetStatus(codes.Error, "")
+		return
+	}
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
 }
