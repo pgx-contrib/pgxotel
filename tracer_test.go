@@ -286,6 +286,22 @@ var _ = Describe("pgxotel unit tests", func() {
 			Expect(codeAttr.Value.AsString()).To(Equal("23505"))
 		})
 
+		It("keeps the error's text out of the span with WithErrorText(false)", func() {
+			t := New(WithErrorText(false))
+			t.stop(t.cfg(), makeSpan(), &pgconn.PgError{Code: "22P02", Message: `invalid input syntax for type uuid: "secret"`})
+			s := exporter.GetSpans()[0]
+			Expect(s.Status).To(Equal(sdktrace.Status{Code: codes.Error}))
+			Expect(s.Events).To(BeEmpty())
+			Expect(findAttr(s.Attributes, "db.response.status_code").Value.AsString()).To(Equal("22P02"))
+			Expect(fmt.Sprintf("%+v", s.Attributes)).NotTo(ContainSubstring("secret"))
+		})
+
+		It("does NOT record an ignored error with WithErrorText(false)", func() {
+			t := New(WithErrorText(false))
+			t.stop(t.cfg(), makeSpan(), pgx.ErrNoRows)
+			Expect(exporter.GetSpans()[0].Status.Code).To(Equal(codes.Unset))
+		})
+
 		It("replaces ignored errors with WithIgnoreErrors", func() {
 			customErr := errors.New("custom benign")
 			t := New(WithIgnoreErrors(nil, customErr))

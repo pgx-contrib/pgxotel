@@ -99,6 +99,7 @@ Available attribute options:
 | `WithSQL(bool)` | `false` | sanitized `db.query.text` |
 | `WithArgs(bool)` | `false` | bound query arguments (`db.query.parameter.<n>`) |
 | `WithPID(bool)` | `false` | PostgreSQL backend process ID (`db.postgresql.pid`) |
+| `WithErrorText(bool)` | `true` | an error's text: the `exception` event and the status description |
 
 Additional configuration options:
 - `WithTracerProvider(trace.TracerProvider)` — scoped tracer provider (resolves `otel.GetTracerProvider()` dynamically when nil/unset).
@@ -110,6 +111,11 @@ Additional configuration options:
 - `WithMetricBuckets([]float64)` — overrides explicit histogram bucket boundaries (in seconds) for `db.client.operation.duration` (default `{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10}`).
 - `WithNameRegexp(*regexp.Regexp)` — custom SQL comment name extractor.
 - `WithIgnoreErrors(...error)` — replaces the ignored errors list (defaults to `sql.ErrNoRows` and `pgx.ErrNoRows`; pass no arguments to record all errors).
+
+PostgreSQL's error messages may quote a value of the query, even while `WithSQL`
+and `WithArgs` are disabled. If your values are sensitive, use
+`WithErrorText(false)`: a failed span keeps its `Error` status and
+`db.response.status_code`, without the text.
 
 ### Named queries
 

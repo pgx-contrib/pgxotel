@@ -37,6 +37,7 @@ type config struct {
 	withConnectionInfo bool
 	withCommandTag     bool
 	withPID            bool
+	withErrorText      bool
 	withMetrics        bool
 	metricBuckets      []float64
 
@@ -53,6 +54,7 @@ func newConfig(opts ...Option) *config {
 		withQueryName:      true,
 		withConnectionInfo: true,
 		withCommandTag:     true,
+		withErrorText:      true,
 		withMetrics:        true,
 		metricBuckets:      defaultMetricBuckets,
 		ignoreErrors:       []error{sql.ErrNoRows, pgx.ErrNoRows},
@@ -192,6 +194,19 @@ func WithCommandTag(enabled bool) Option {
 func WithPID(enabled bool) Option {
 	return func(c *config) {
 		c.withPID = enabled
+	}
+}
+
+// WithErrorText enables or disables recording an error's text on spans, as the
+// "exception" event and the status description (enabled by default).
+//
+// PostgreSQL's error messages may quote a value of the query, even while
+// [WithSQL] and [WithArgs] are disabled. When disabled, a span that failed still
+// has the Error status, and "db.response.status_code" when PostgreSQL
+// answered the error.
+func WithErrorText(enabled bool) Option {
+	return func(c *config) {
+		c.withErrorText = enabled
 	}
 }
 
