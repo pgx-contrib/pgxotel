@@ -26,7 +26,7 @@ to export connection pool metrics.
 - Follows stable OpenTelemetry semantic conventions (`semconv/v1.40.0`):
   `db.system.name`, `db.namespace`, `db.operation.name`, `db.query.text`,
   `db.query.parameter.<n>`, `db.collection.name`, `db.response.status_code`,
-  `error.type`, `server.address`, `server.port`
+  `error.type` (metrics only), `server.address`, `server.port`
 - Sensitive attributes (`db.query.text`, `db.query.parameter.<n>`,
   `db.postgresql.pid`) are **opt-in** and disabled by default
 - Dynamic global `TracerProvider` and `MeterProvider` resolution when unset
@@ -103,13 +103,13 @@ Available attribute options:
 
 Additional configuration options:
 - `WithTracerProvider(trace.TracerProvider)` — scoped tracer provider (resolves `otel.GetTracerProvider()` dynamically when nil/unset).
-- `WithScopeName(string)` — instrumentation scope name passed to `TracerProvider.Tracer` and `MeterProvider.Meter`.
+- `WithScopeName(string)` — instrumentation scope name passed to `TracerProvider.Tracer` and `MeterProvider.Meter` (default `"github.com/pgx-contrib/pgxotel"`).
 - `WithTracerOptions(...trace.TracerOption)` — additional `trace.TracerOption`s.
 - `WithMeterProvider(metric.MeterProvider)` — scoped meter provider for query metrics (resolves `otel.GetMeterProvider()` dynamically when nil/unset).
 - `WithMeterOptions(...metric.MeterOption)` — additional `metric.MeterOption`s.
 - `WithMetrics(bool)` — enables or disables query duration metrics (default `true`).
-- `WithMetricBuckets([]float64)` — overrides explicit histogram bucket boundaries (in seconds) for `db.client.operation.duration` (default `{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10}`).
-- `WithNameRegexp(*regexp.Regexp)` — custom SQL comment name extractor.
+- `WithMetricBuckets([]float64)` — overrides explicit histogram bucket boundaries (in seconds) for `db.client.operation.duration` (default `{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10}`; `nil` or empty slices are ignored).
+- `WithNameRegexp(*regexp.Regexp)` — custom SQL comment name extractor (default ``^\s*--\s+name:\s+(\w+)``; `nil` is ignored).
 - `WithIgnoreErrors(...error)` — replaces the ignored errors list (defaults to `sql.ErrNoRows` and `pgx.ErrNoRows`; pass no arguments to record all errors).
 
 PostgreSQL's error messages may quote a value of the query, even while `WithSQL`
@@ -157,11 +157,12 @@ Event message names: `"Connect"`, `"Prepare"`, `"Query"`, `"CopyFrom"`,
 | `db.namespace` | database name | `WithConnectionInfo` (default `true`) |
 | `server.address` | host | `WithConnectionInfo` (default `true`) |
 | `server.port` | port | `WithConnectionInfo` (default `true`) |
-| `db.operation.name` | `SELECT` / `INSERT` / `UPDATE` / `DELETE` / `UNKNOWN` | `WithCommandTag` (default `true`) |
+| `db.operation.name` | upper-cased `CommandTag` verb (e.g. `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `COPY`; omitted when empty) | `WithCommandTag` (default `true`) |
 | `db.collection.name` | table name (CopyFrom only) | always on CopyFrom |
 | `db.query.text` | sanitized SQL | `WithSQL` (default `false`) |
 | `db.query.parameter.<n>` | 1-indexed query argument | `WithArgs` (default `false`) |
 | `db.postgresql.pid` | backend PID | `WithPID` (default `false`) |
+| `db.response.status_code` | PostgreSQL SQLSTATE (`*pgconn.PgError.Code`) | non-ignored `*pgconn.PgError` only |
 
 ## Metrics
 
@@ -177,7 +178,7 @@ and `WithIgnoreErrors` configuration as tracing.
 | `db.namespace` | database name | `WithConnectionInfo` (default `true`) |
 | `server.address` | host | `WithConnectionInfo` (default `true`) |
 | `server.port` | port | `WithConnectionInfo` (default `true`) |
-| `db.operation.name` | `-- name: <Name>`, first SQL keyword, `CommandTag` verb, or `"db.query"`; `"COPY"` for CopyFrom; `"BATCH"` for Batch | `WithQueryName` / always |
+| `db.operation.name` | `-- name: <Name>`, first SQL keyword, `CommandTag` verb, or `"db.query"`; `"COPY"` for CopyFrom; `"BATCH"` for Batch | `WithQueryName` (`-- name:`), `WithCommandTag` (`CommandTag`), otherwise always |
 | `db.collection.name` | table name (CopyFrom only) | always on CopyFrom |
 | `error.type` | PostgreSQL SQLSTATE (`*pgconn.PgError`), `context.Canceled` / `context.DeadlineExceeded`, or unwrapped Go error type | non-ignored errors only |
 | `db.response.status_code` | PostgreSQL SQLSTATE (`*pgconn.PgError.Code`) | non-ignored `*pgconn.PgError` only |
@@ -203,11 +204,15 @@ defer reg.Unregister()
 
 Available `PoolOption`s:
 - `WithPoolMeterProvider(metric.MeterProvider)` — meter provider (default `otel.GetMeterProvider()`).
-- `WithPoolScopeName(string)` — instrumentation scope name (default `"github.com/pgx-contrib/pgxotel"`).
+- `WithPoolScopeName(string)` — instrumentation scope name (default `"github.com/pgx-contrib/pgxotel"`; empty strings are ignored).
 - `WithPoolMeterOptions(...metric.MeterOption)` — additional `metric.MeterOption`s.
 - `WithPoolName(string)` — overrides `db.client.connection.pool.name` (defaults to database name, falling back to `host:port` or `"default"`).
 - `WithPoolAttributes(...attribute.KeyValue)` — constant attributes added to all pool metrics.
 - `WithPoolExtendedMetrics(bool)` — enables or disables the extended `pgx.pool.*` metrics below (default `true`).
+
+All pool metrics include `db.system.name="postgresql"`, `db.namespace` (when
+non-empty), `db.client.connection.pool.name`, and any attributes passed via
+`WithPoolAttributes`.
 
 Standard OTel instruments (always emitted):
 
